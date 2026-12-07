@@ -29,7 +29,7 @@ No other permissions are requested.
 2. Click the **Beneath Chat Export** button in the toolbar.
 3. Pick chats, or click **Pick all in this project**.
 4. Click **Export** and save the ZIP file.
-5. Import the ZIP file in Beneath.
+5. Import the ZIP file in Beneath. If the export was split, import each file.
 
 ## Output format
 
@@ -37,6 +37,9 @@ The ZIP is named `beneath-chat-export-<date>.zip`. It contains:
 
 - `manifest.json`: the export date, the projects, and one entry per chat (`ok` or `failed`).
 - `conversations/<uuid>.json`: each chat, as claude.ai returns it.
+
+Exports of more than 500 chats are split into several ZIP files of up to 500 chats each, named
+`beneath-chat-export-<date>-part-N-of-M.zip`. Each file has its own `manifest.json`.
 
 File names use ids only, never chat titles. Full format: [docs/SPEC.md](docs/SPEC.md).
 

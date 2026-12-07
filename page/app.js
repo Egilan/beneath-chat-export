@@ -4,7 +4,7 @@
  */
 
 import { BridgeClient, BridgeError, BridgeUnavailableError } from './bridge-client.js';
-import { filterConversations, groupByProject, loadLibrary, runExport } from './model.js';
+import { CHATS_PER_PART, filterConversations, groupByProject, loadLibrary, runExport } from './model.js';
 
 const CLAUDE_URL = 'https://claude.ai/';
 const OPEN_MESSAGE = 'Open claude.ai and sign in, then try again. If claude.ai is already open, reload that tab first.';
@@ -595,29 +595,51 @@ function download({ blob, fileName }) {
 }
 
 /**
- * Shows the done screen and starts the download.
- * @param {{ blob: Blob, fileName: string, failedCount: number, manifest: { conversations: { status: string }[] } }} result
+ * One row per ZIP file with its own Download button. The button has the file name as its accessible name.
+ * @param {{ blob: Blob, fileName: string }} part
+ * @returns {HTMLElement}
  */
-function showDone(result) {
-  const saved = result.manifest.conversations.filter((entry) => entry.status === 'ok').length;
-  const failed = result.failedCount;
+function partRow(part) {
+  const saveButton = button('Download', () => download(part));
+  saveButton.setAttribute('aria-label', `Download ${part.fileName}`);
+  return h('div', { class: 'chat-row' }, h('span', { class: 'chat-title' }, part.fileName), saveButton);
+}
+
+/**
+ * Shows the done screen. A single file downloads straight away. Several files are listed with a Download
+ * button each, since browsers block a run of automatic downloads.
+ * @param {{ parts: { blob: Blob, fileName: string, manifest: { conversations: { status: string }[] } }[], failedCount: number }} result
+ */
+function showDone({ parts, failedCount: failed }) {
+  const saved = parts.reduce(
+    (total, part) => total + part.manifest.conversations.filter((entry) => entry.status === 'ok').length,
+    0,
+  );
+  const [single] = parts;
+  const isSplit = parts.length > 1;
   render(
     screen(
-      h('p', { class: 'status' }, `Saved ${countLabel(saved)} to ${result.fileName}.`),
+      h(
+        'p',
+        { class: 'status' },
+        isSplit ? `Saved ${countLabel(saved)} in ${parts.length} files.` : `Saved ${countLabel(saved)} to ${single.fileName}.`,
+      ),
+      isSplit ? h('p', { class: 'muted' }, `Split into files of up to ${CHATS_PER_PART} chats each.`) : '',
+      isSplit ? h('div', { class: 'chat-list' }, ...parts.map(partRow)) : '',
       failed > 0
         ? h(
             'p',
             { class: 'muted' },
-            `${countLabel(failed)} could not be read and ${failed === 1 ? 'is' : 'are'} listed as failed in the file.`,
+            `${countLabel(failed)} could not be read and ${failed === 1 ? 'is' : 'are'} listed as failed in ${isSplit ? 'its' : 'the'} file.`,
           )
         : '',
       actions(
-        button('Download again', () => download(result)),
+        isSplit ? '' : button('Download again', () => download(single)),
         button('Pick more chats', () => showPicking()),
       ),
     ),
   );
-  download(result);
+  if (!isSplit) download(single);
 }
 
 connect();

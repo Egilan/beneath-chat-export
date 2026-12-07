@@ -8,7 +8,9 @@ import {
   groupByProject,
   mapWithConcurrency,
   exportFileName,
+  exportPartFileName,
   runExport,
+  CHATS_PER_PART,
 } from '../page/model.js';
 
 function fakeClient(overrides = {}) {
@@ -34,7 +36,7 @@ function fakeClient(overrides = {}) {
 function fakeWriter() {
   const writer = {
     added: [],
-    add(name, data) {
+    async add(name, data) {
       writer.added.push({ name, data });
     },
     toBlob() {
@@ -336,9 +338,10 @@ test('runExport writes conversations and a manifest in the SPEC shape', async ()
     onProgress: (p) => progress.push(p),
   });
 
-  assert.equal(result.fileName, 'beneath-chat-export-2026-12-07.zip');
+  assert.equal(result.parts.length, 1);
+  assert.equal(result.parts[0].fileName, 'beneath-chat-export-2026-12-07.zip');
   assert.equal(result.failedCount, 1);
-  assert.equal(result.blob instanceof Blob, true);
+  assert.equal(result.parts[0].blob instanceof Blob, true);
   assert.deepEqual(progress.at(-1), { done: 3, total: 3, failed: 1 });
 
   const expectedManifest = {
@@ -354,7 +357,7 @@ test('runExport writes conversations and a manifest in the SPEC shape', async ()
       { uuid: 'c3', file: null, projectUuid: null, status: 'failed', error: 'HTTP 500' },
     ],
   };
-  assert.deepEqual(result.manifest, expectedManifest);
+  assert.deepEqual(result.parts[0].manifest, expectedManifest);
 
   assert.deepEqual(writer.added.map((a) => a.name), [
     'conversations/c1.json',
@@ -377,15 +380,16 @@ test('runExport records invalid ids as failed without calling the client', async
   });
   assert.equal(client.calls.filter((c) => c === 'getConversation').length, 1);
   assert.equal(result.failedCount, 2);
-  assert.deepEqual(result.manifest.conversations[0], {
+  const { conversations } = result.parts[0].manifest;
+  assert.deepEqual(conversations[0], {
     uuid: 'bad id',
     file: null,
     projectUuid: null,
     status: 'failed',
     error: 'Invalid id',
   });
-  assert.equal(result.manifest.conversations[1].error, 'Invalid id');
-  assert.equal(result.manifest.conversations[2].status, 'ok');
+  assert.equal(conversations[1].error, 'Invalid id');
+  assert.equal(conversations[2].status, 'ok');
 });
 
 test('runExport propagates BridgeUnavailableError and creates no writer', async () => {
@@ -444,7 +448,116 @@ test('runExport takes project membership from picked list items and skips duplic
     extensionVersion: '0.1.0',
     createWriter: async () => writer,
   });
-  assert.deepEqual(result.manifest.conversations.map((c) => [c.uuid, c.projectUuid]), [['c1', 'p1'], ['c2', null]]);
-  assert.deepEqual(result.manifest.projects, [{ uuid: 'p1', name: 'Who am I?!' }]);
+  assert.deepEqual(result.parts[0].manifest.conversations.map((c) => [c.uuid, c.projectUuid]), [['c1', 'p1'], ['c2', null]]);
+  assert.deepEqual(result.parts[0].manifest.projects, [{ uuid: 'p1', name: 'Who am I?!' }]);
   assert.equal(client.calls.filter((name) => name === 'getConversation').length, 2);
+});
+
+test('exportPartFileName uses the plain name for one part and numbered names for several', () => {
+  const date = new Date(2026, 11, 7, 9, 0);
+  assert.equal(exportPartFileName(date, 1, 1), 'beneath-chat-export-2026-12-07.zip');
+  assert.equal(exportPartFileName(date, 1, 3), 'beneath-chat-export-2026-12-07-part-1-of-3.zip');
+  assert.equal(exportPartFileName(date, 3, 3), 'beneath-chat-export-2026-12-07-part-3-of-3.zip');
+});
+
+test('CHATS_PER_PART is 500', () => {
+  assert.equal(CHATS_PER_PART, 500);
+});
+
+test('runExport splits 1,201 chats into parts of 500, 500 and 201 with their own manifests', async () => {
+  const writers = [];
+  const picked = Array.from({ length: 1201 }, (_, i) =>
+    item({ uuid: `c${i}`, projectUuid: i < 600 ? 'p1' : null }),
+  );
+  const client = fakeClient({ getConversation: async (uuid) => ({ uuid }) });
+  const result = await runExport({
+    client,
+    picked,
+    projects: [
+      { uuid: 'p1', name: 'Work' },
+      { uuid: 'p2', name: 'Unused' },
+    ],
+    extensionVersion: '0.1.0',
+    now: () => new Date(2026, 11, 7, 18, 0),
+    createWriter: async () => {
+      const writer = fakeWriter();
+      writers.push(writer);
+      return writer;
+    },
+  });
+
+  assert.equal(result.parts.length, 3);
+  assert.equal(result.failedCount, 0);
+  assert.deepEqual(
+    result.parts.map((part) => part.fileName),
+    [
+      'beneath-chat-export-2026-12-07-part-1-of-3.zip',
+      'beneath-chat-export-2026-12-07-part-2-of-3.zip',
+      'beneath-chat-export-2026-12-07-part-3-of-3.zip',
+    ],
+  );
+  assert.deepEqual(
+    result.parts.map((part) => part.manifest.conversations.length),
+    [500, 500, 201],
+  );
+  assert.deepEqual(
+    result.parts.map((part) => [part.manifest.part, part.manifest.partCount]),
+    [
+      [1, 3],
+      [2, 3],
+      [3, 3],
+    ],
+  );
+  assert.deepEqual(
+    result.parts.map((part) => part.manifest.projects),
+    [[{ uuid: 'p1', name: 'Work' }], [{ uuid: 'p1', name: 'Work' }], []],
+  );
+  assert.equal(result.parts[1].manifest.conversations[0].uuid, 'c500');
+  assert.equal(result.parts[2].manifest.conversations.at(-1).uuid, 'c1200');
+
+  assert.deepEqual(
+    writers.map((writer) => writer.added.filter((a) => a.name.startsWith('conversations/')).length),
+    [500, 500, 201],
+  );
+  assert.deepEqual(
+    writers.map((writer) => writer.added.at(-1).name),
+    ['manifest.json', 'manifest.json', 'manifest.json'],
+  );
+});
+
+test('runExport counts a failed chat in its own part', async () => {
+  const picked = Array.from({ length: 501 }, (_, i) => `c${i}`);
+  const client = fakeClient({
+    getConversation: async (uuid) => {
+      if (uuid === 'c500') throw new BridgeError(500, 'server');
+      return { uuid };
+    },
+  });
+  const result = await runExport({
+    client,
+    picked,
+    projects: [],
+    extensionVersion: '0.1.0',
+    createWriter: async () => fakeWriter(),
+  });
+
+  assert.equal(result.parts.length, 2);
+  assert.equal(result.failedCount, 1);
+  assert.equal(result.parts[0].manifest.conversations.every((c) => c.status === 'ok'), true);
+  assert.deepEqual(result.parts[1].manifest.conversations, [
+    { uuid: 'c500', file: null, projectUuid: null, status: 'failed', error: 'HTTP 500' },
+  ]);
+});
+
+test('runExport with one part leaves part fields out of the manifest', async () => {
+  const result = await runExport({
+    client: fakeClient({ getConversation: async (uuid) => ({ uuid }) }),
+    picked: ['c1'],
+    projects: [],
+    extensionVersion: '0.1.0',
+    createWriter: async () => fakeWriter(),
+  });
+  assert.equal(result.parts.length, 1);
+  assert.equal('part' in result.parts[0].manifest, false);
+  assert.equal('partCount' in result.parts[0].manifest, false);
 });

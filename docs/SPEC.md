@@ -24,7 +24,7 @@ content/bridge.js     Content script on https://claude.ai/* (classic script, doc
 page/index.html       The extension's own page: picking, export run, download.
 page/app.js           UI + export run (ES module).
 page/bridge-client.js Finds a claude.ai tab and talks to content/bridge.js (ES module).
-page/zip.js           Stored-only ZIP writer (ES module).
+page/zip.js           ZIP writer, deflate with stored fallback (ES module).
 page/styles.css
 tests/                Node tests (node --test), no dependencies.
 ```
@@ -75,16 +75,22 @@ then try again" with a button that opens claude.ai and a Retry button.
 - A few requests at a time (default 3), with retry and backoff on 429 / 5xx. Progress: "12 of 308".
 - Cancel stops further requests; nothing is downloaded on cancel.
 - A chat that fails after retries is listed in the manifest as failed; the export still completes.
+- Exports are split into parts of at most `CHATS_PER_PART` (500) chats, in pick order. Each part is its own ZIP with its
+  own manifest. One part: `beneath-chat-export-<yyyy-mm-dd>.zip`. Several: `beneath-chat-export-<yyyy-mm-dd>-part-N-of-M.zip`.
+- One part downloads straight away. Several parts are listed on the done screen, each with its own Download button
+  (browsers block a run of automatic downloads).
 
 ## ZIP format (`beneath-chat-export`, version 1)
 
 ```
-beneath-chat-export-<yyyy-mm-dd>.zip
+beneath-chat-export-<yyyy-mm-dd>.zip                  (or -part-N-of-M.zip when split)
   manifest.json
   conversations/<conversation-uuid>.json
 ```
 
 - File names contain ids only, never titles.
+- A part's `manifest.json` lists only that part's chats and the projects used in it. When there is more than one
+  part, it also has `"part": N` and `"partCount": M` (1-based). A single-file export has neither field.
 - `conversations/<uuid>.json`: the conversation exactly as claude.ai returns it (web API shape: `uuid`, `name`,
   `created_at`, `updated_at`, `project_uuid`, `is_starred`, `model`, `current_leaf_message_uuid`, `chat_messages[]`
   with `uuid`, `parent_message_uuid`, `sender`, `content[]`, ...). No changes, no trimming.
@@ -106,11 +112,13 @@ beneath-chat-export-<yyyy-mm-dd>.zip
 ```
 
 - `projects` lists only projects that have at least one exported chat.
-- ZIP entries are stored (no compression) by our own small ZIP writer (CRC-32, local headers, central directory,
-  UTF-8 names). No third-party ZIP library.
-- `page/zip.js` API: `class ZipWriter { add(name: string, data: Uint8Array | string): void; toBlob(): Blob }`.
-  Strings are UTF-8 encoded. `toBlob` returns a Blob built from parts (no single giant buffer). Max 65,535 entries
-  and 4 GiB total (no ZIP64): `add` throws past those limits. Dates: the export time in DOS format.
+- ZIP entries are deflated (method 8, `CompressionStream('deflate-raw')`) and stored (method 0) when deflate does not
+  make them smaller. Written by our own small ZIP writer (CRC-32, local headers, central directory, UTF-8 names).
+  No third-party ZIP library.
+- `page/zip.js` API: `class ZipWriter { add(name: string, data: Uint8Array | string): Promise<void>; toBlob(): Blob }`.
+  Strings are UTF-8 encoded. `add` reserves the name when called, so a duplicate name is rejected even when two adds run
+  at once. `toBlob` returns a Blob built from parts (no single giant buffer). Max 65,535 entries and 4 GiB total (no
+  ZIP64): `add` rejects past those limits. Dates: the export time in DOS format.
 
 ## Download
 

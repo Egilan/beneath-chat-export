@@ -1,6 +1,7 @@
 /**
- * Stored-only ZIP writer: CRC-32, local headers, central directory, UTF-8 names.
- * No compression, no ZIP64, no dependencies. Works in browsers and Node 22.
+ * ZIP writer: CRC-32, local headers, central directory, UTF-8 names. Entries are deflated with
+ * CompressionStream('deflate-raw') and stored when deflate does not make them smaller.
+ * No ZIP64, no dependencies. Works in browsers and Node 22.
  */
 
 const SIG_LOCAL = 0x04034b50;
@@ -8,6 +9,8 @@ const SIG_CENTRAL = 0x02014b50;
 const SIG_END = 0x06054b50;
 const VERSION = 20;
 const FLAG_UTF8 = 0x0800;
+const METHOD_STORED = 0;
+const METHOD_DEFLATE = 8;
 const LOCAL_HEADER_SIZE = 30;
 const CENTRAL_HEADER_SIZE = 46;
 const END_RECORD_SIZE = 22;
@@ -62,7 +65,19 @@ function checkName(name) {
 }
 
 /**
- * Collects stored entries and writes them out as one ZIP Blob.
+ * Deflates bytes (raw deflate, ZIP method 8). Keeps them unchanged (method 0) when deflate is not smaller.
+ * @param {Uint8Array} bytes
+ * @returns {Promise<{ method: number, payload: Uint8Array }>}
+ */
+async function compressEntry(bytes) {
+  const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+  const deflated = new Uint8Array(await new Response(stream).arrayBuffer());
+  if (deflated.length < bytes.length) return { method: METHOD_DEFLATE, payload: deflated };
+  return { method: METHOD_STORED, payload: bytes };
+}
+
+/**
+ * Collects entries and writes them out as one ZIP Blob.
  */
 export class ZipWriter {
   #dos;
@@ -84,16 +99,18 @@ export class ZipWriter {
   }
 
   /**
-   * Adds a stored entry. Strings are UTF-8 encoded. Do not modify `data` after calling this.
+   * Adds an entry, deflated when that makes it smaller. Strings are UTF-8 encoded. Do not modify `data` after
+   * calling this. The name is reserved when the call starts, so two adds of one name cannot both succeed.
    * @param {string} name Path inside the archive, e.g. "conversations/<uuid>.json".
    * @param {Uint8Array | string} data
+   * @returns {Promise<void>}
    */
-  add(name, data) {
+  async add(name, data) {
     checkName(name);
     if (this.#names.has(name)) {
       throw new Error(`ZipWriter: duplicate entry "${name}"`);
     }
-    if (this.#centralHeaders.length >= MAX_ENTRIES) {
+    if (this.#names.size >= MAX_ENTRIES) {
       throw new Error('ZipWriter: too many entries (max 65535)');
     }
     const bytes = typeof data === 'string' ? this.#encoder.encode(data) : data;
@@ -104,12 +121,22 @@ export class ZipWriter {
     if (nameBytes.length > MAX_UINT16) {
       throw new Error('ZipWriter: entry name is longer than 65535 bytes');
     }
-    const crc = crc32(bytes);
-    const size = bytes.length;
+    this.#names.add(name);
+    try {
+      const { method, payload } = await compressEntry(bytes);
+      this.#commit(nameBytes, { method, payload, size: bytes.length, crc: crc32(bytes) });
+    } catch (error) {
+      this.#names.delete(name);
+      throw error;
+    }
+  }
+
+  #commit(nameBytes, { method, payload, size, crc }) {
+    const compressedSize = payload.length;
     const localLength = LOCAL_HEADER_SIZE + nameBytes.length;
     const centralLength = CENTRAL_HEADER_SIZE + nameBytes.length;
     const offset = this.#offset;
-    const end = offset + localLength + size;
+    const end = offset + localLength + compressedSize;
     if (end + this.#centralSize + centralLength + END_RECORD_SIZE > MAX_UINT32) {
       throw new Error('ZipWriter: archive would exceed 4 GiB (ZIP64 is not supported)');
     }
@@ -119,10 +146,11 @@ export class ZipWriter {
     lv.setUint32(0, SIG_LOCAL, true);
     lv.setUint16(4, VERSION, true);
     lv.setUint16(6, FLAG_UTF8, true);
+    lv.setUint16(8, method, true);
     lv.setUint16(10, this.#dos.time, true);
     lv.setUint16(12, this.#dos.date, true);
     lv.setUint32(14, crc, true);
-    lv.setUint32(18, size, true);
+    lv.setUint32(18, compressedSize, true);
     lv.setUint32(22, size, true);
     lv.setUint16(26, nameBytes.length, true);
     local.set(nameBytes, LOCAL_HEADER_SIZE);
@@ -133,17 +161,17 @@ export class ZipWriter {
     cv.setUint16(4, VERSION, true);
     cv.setUint16(6, VERSION, true);
     cv.setUint16(8, FLAG_UTF8, true);
+    cv.setUint16(10, method, true);
     cv.setUint16(12, this.#dos.time, true);
     cv.setUint16(14, this.#dos.date, true);
     cv.setUint32(16, crc, true);
-    cv.setUint32(20, size, true);
+    cv.setUint32(20, compressedSize, true);
     cv.setUint32(24, size, true);
     cv.setUint16(28, nameBytes.length, true);
     cv.setUint32(42, offset, true);
     central.set(nameBytes, CENTRAL_HEADER_SIZE);
 
-    this.#names.add(name);
-    this.#parts.push(local, bytes);
+    this.#parts.push(local, payload);
     this.#centralHeaders.push(central);
     this.#centralSize += centralLength;
     this.#offset = end;

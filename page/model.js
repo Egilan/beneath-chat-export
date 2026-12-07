@@ -8,6 +8,8 @@ const UNNAMED_PROJECT = 'Unnamed project';
 const NOT_IN_PROJECT = 'Not in a project';
 const ID_PATTERN = /^[A-Za-z0-9-]+$/;
 
+export const CHATS_PER_PART = 500;
+
 function parseDate(value) {
   if (!value) return null;
   const date = new Date(value);
@@ -243,18 +245,87 @@ export async function mapWithConcurrency(items, limit, fn, signal) {
   return results;
 }
 
+function exportDay(date) {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
 /**
  * @param {Date} date
  * @returns {string} e.g. `beneath-chat-export-2026-12-07.zip` (local date).
  */
 export function exportFileName(date) {
-  const day = `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
-  return `beneath-chat-export-${day}.zip`;
+  return `beneath-chat-export-${exportDay(date)}.zip`;
 }
 
 /**
- * Fetches the picked chats and packs them with manifest.json into one ZIP.
- * Chat failures are recorded in the manifest. Unavailable bridge and abort errors stop the export.
+ * @param {Date} date
+ * @param {number} part 1-based part number.
+ * @param {number} partCount
+ * @returns {string} The plain file name when there is one part, else e.g.
+ *   `beneath-chat-export-2026-12-07-part-1-of-3.zip`.
+ */
+export function exportPartFileName(date, part, partCount) {
+  if (partCount <= 1) return exportFileName(date);
+  return `beneath-chat-export-${exportDay(date)}-part-${part}-of-${partCount}.zip`;
+}
+
+/**
+ * Splits fetched chats (in pick order) into parts of up to CHATS_PER_PART. Always returns at least one part.
+ * @param {object[]} results
+ * @returns {object[][]}
+ */
+function splitIntoParts(results) {
+  const partCount = Math.max(1, Math.ceil(results.length / CHATS_PER_PART));
+  return Array.from({ length: partCount }, (_, index) =>
+    results.slice(index * CHATS_PER_PART, (index + 1) * CHATS_PER_PART),
+  );
+}
+
+/**
+ * Writes one part: its conversations, the projects used in it, and its manifest.json.
+ * @param {object} options
+ * @param {object[]} options.entries Fetched chats of this part, in pick order.
+ * @param {number} options.part 1-based part number.
+ * @param {number} options.partCount
+ * @param {Date} options.date
+ * @param {{ uuid: string, name: string }[]} options.projects Known projects.
+ * @param {string} options.extensionVersion
+ * @param {(options: { date: Date }) => Promise<{ add(name: string, data: string): Promise<void>, toBlob(): Blob }>} options.createWriter
+ * @returns {Promise<{ blob: Blob, manifest: object, fileName: string }>}
+ */
+async function writePart({ entries, part, partCount, date, projects, extensionVersion, createWriter }) {
+  const writer = await createWriter({ date });
+  const okEntries = entries.filter((entry) => entry.status === 'ok');
+  for (const entry of okEntries) {
+    await writer.add(`conversations/${entry.uuid}.json`, JSON.stringify(entry.raw));
+  }
+  const usedProjectUuids = new Set(okEntries.map((entry) => entry.projectUuid).filter(Boolean));
+  const knownProjects = projects.filter((project) => usedProjectUuids.has(project.uuid));
+  const knownUuids = new Set(knownProjects.map((project) => project.uuid));
+  const unknownProjects = [...usedProjectUuids]
+    .filter((uuid) => !knownUuids.has(uuid))
+    .map((uuid) => ({ uuid, name: UNNAMED_PROJECT }));
+  const manifest = {
+    format: 'beneath-chat-export',
+    formatVersion: 1,
+    source: 'claude',
+    exportedAt: date.toISOString(),
+    extensionVersion,
+    ...(partCount > 1 ? { part, partCount } : {}),
+    projects: [...knownProjects, ...unknownProjects].map((project) => ({ uuid: project.uuid, name: project.name })),
+    conversations: entries.map((entry) =>
+      entry.status === 'ok'
+        ? { uuid: entry.uuid, file: `conversations/${entry.uuid}.json`, projectUuid: entry.projectUuid, status: 'ok' }
+        : { uuid: entry.uuid, file: null, projectUuid: null, status: 'failed', error: entry.error },
+    ),
+  };
+  await writer.add('manifest.json', JSON.stringify(manifest, null, 2));
+  return { blob: writer.toBlob(), manifest, fileName: exportPartFileName(date, part, partCount) };
+}
+
+/**
+ * Fetches the picked chats and packs them into one ZIP per part of up to CHATS_PER_PART chats. Each part has its
+ * own manifest.json. Chat failures are recorded in the manifest. Unavailable bridge and abort errors stop the export.
  * @param {object} options
  * @param {object} options.client BridgeClient (or compatible).
  * @param {(string|{ uuid: string, projectUuid?: string|null })[]} options.picked Chats in display order: list items or uuids.
@@ -264,8 +335,9 @@ export function exportFileName(date) {
  * @param {(p: { done: number, total: number, failed: number }) => void} [options.onProgress]
  * @param {number} [options.concurrency=3]
  * @param {() => Date} [options.now]
- * @param {(options: { date: Date }) => Promise<{ add(name: string, data: string): void, toBlob(): Blob }>} [options.createWriter]
- * @returns {Promise<{ blob: Blob, manifest: object, failedCount: number, fileName: string }>}
+ * @param {(options: { date: Date }) => Promise<{ add(name: string, data: string): Promise<void>, toBlob(): Blob }>} [options.createWriter]
+ * @returns {Promise<{ parts: { blob: Blob, manifest: object, fileName: string }[], failedCount: number }>}
+ *   One entry per ZIP file, in part order. `failedCount` counts failed chats across all parts.
  */
 export async function runExport({
   client,
@@ -295,30 +367,20 @@ export async function runExport({
     },
     signal,
   );
-  const writer = await createWriter({ date });
-  const okEntries = results.filter((entry) => entry.status === 'ok');
-  for (const entry of okEntries) {
-    writer.add(`conversations/${entry.uuid}.json`, JSON.stringify(entry.raw));
+  const slices = splitIntoParts(results);
+  const parts = [];
+  for (const [index, entries] of slices.entries()) {
+    parts.push(
+      await writePart({
+        entries,
+        part: index + 1,
+        partCount: slices.length,
+        date,
+        projects,
+        extensionVersion,
+        createWriter,
+      }),
+    );
   }
-  const usedProjectUuids = new Set(okEntries.map((entry) => entry.projectUuid).filter(Boolean));
-  const knownProjects = projects.filter((project) => usedProjectUuids.has(project.uuid));
-  const knownUuids = new Set(knownProjects.map((project) => project.uuid));
-  const unknownProjects = [...usedProjectUuids]
-    .filter((uuid) => !knownUuids.has(uuid))
-    .map((uuid) => ({ uuid, name: UNNAMED_PROJECT }));
-  const manifest = {
-    format: 'beneath-chat-export',
-    formatVersion: 1,
-    source: 'claude',
-    exportedAt: date.toISOString(),
-    extensionVersion,
-    projects: [...knownProjects, ...unknownProjects].map((project) => ({ uuid: project.uuid, name: project.name })),
-    conversations: results.map((entry) =>
-      entry.status === 'ok'
-        ? { uuid: entry.uuid, file: `conversations/${entry.uuid}.json`, projectUuid: entry.projectUuid, status: 'ok' }
-        : { uuid: entry.uuid, file: null, projectUuid: null, status: 'failed', error: entry.error },
-    ),
-  };
-  writer.add('manifest.json', JSON.stringify(manifest, null, 2));
-  return { blob: writer.toBlob(), manifest, failedCount, fileName: exportFileName(date) };
+  return { parts, failedCount };
 }
