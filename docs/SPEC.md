@@ -69,7 +69,9 @@ then try again" with a button that opens claude.ai and a Retry button.
 
 ## Export
 
-- Fetch each picked chat in full (all messages of the current branch, as the web app shows it).
+- Fetch each picked chat in full: the whole message tree (`tree=true`), including branches you moved away from
+  after editing or regenerating. `current_leaf_message_uuid` marks the branch the web app shows; the importer walks
+  back from it through `parent_message_uuid`. The key can be missing (empty chats).
 - A few requests at a time (default 3), with retry and backoff on 429 / 5xx. Progress: "12 of 308".
 - Cancel stops further requests; nothing is downloaded on cancel.
 - A chat that fails after retries is listed in the manifest as failed; the export still completes.
