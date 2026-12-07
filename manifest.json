@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "Beneath Chat Export",
+  "version": "0.1.0",
+  "description": "Export chosen Claude chats as a file you can import into Beneath.",
+  "host_permissions": ["https://claude.ai/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Beneath Chat Export"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://claude.ai/*"],
+      "js": ["content/bridge.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "beneath-chat-export@egilan"
+    }
+  }
+}
